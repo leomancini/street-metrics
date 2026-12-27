@@ -74,6 +74,18 @@ const ANALYSIS_SCHEMA = {
     required: ["timestamp", "day_of_week", "daylight", "activity", "atmosphere", "building_occupancy", "street_features", "seasonal", "urban_vibe"]
 };
 
+// Claude needs every object in the schema to rule out extra fields.
+const closeObjects = (schema) =>
+    schema.type === 'object'
+        ? {
+              ...schema,
+              additionalProperties: false,
+              properties: Object.fromEntries(
+                  Object.entries(schema.properties).map(([name, value]) => [name, closeObjects(value)])
+              )
+          }
+        : schema;
+
 export async function analyzeImage(imagePath) {
     const absolutePath = path.resolve(imagePath);
     const imageData = fs.readFileSync(absolutePath);
@@ -83,9 +95,16 @@ export async function analyzeImage(imagePath) {
     // Extract filename for context (contains timestamp info)
     const filename = path.basename(imagePath);
 
-    const response = await client.messages.create({
-        model: 'claude-sonnet-4-20250514',
-        max_tokens: 1024,
+    const response = await client.beta.messages.create({
+        model: 'claude-sonnet-5-6',
+        max_tokens: 16000,
+        // If a safety filter declines by mistake, retry on another Claude model.
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+        output_config: {
+            effort: 'low',
+            format: { type: 'json_schema', schema: closeObjects(ANALYSIS_SCHEMA) }
+        },
         messages: [
             {
                 role: 'user',
@@ -106,22 +125,12 @@ Carefully observe and estimate all fields. For counts (vehicles, pedestrians, et
                     }
                 ]
             }
-        ],
-        tools: [
-            {
-                name: 'scene_analysis',
-                description: 'Record the structured analysis of the street camera image',
-                input_schema: ANALYSIS_SCHEMA
-            }
-        ],
-        tool_choice: { type: 'tool', name: 'scene_analysis' }
+        ]
     });
 
-    // Extract the tool use result
-    const toolUse = response.content.find(block => block.type === 'tool_use');
-    if (!toolUse) {
-        throw new Error('Claude did not return structured tool output');
+    if (response.stop_reason !== 'end_turn') {
+        throw new Error(`Claude stopped early: ${response.stop_reason}`);
     }
 
-    return toolUse.input;
+    return JSON.parse(response.content.filter((block) => block.type === 'text').at(-1).text);
 }
